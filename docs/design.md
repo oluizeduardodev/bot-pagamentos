@@ -187,7 +187,7 @@ Ambos os processos inicializam o Sentry com uma tag `process=bot|receiver`.
 **As peças:**
 
 1. **Contrato único** (`ports.PaymentGateway`), que todo gateway cumpre:
-   - `spec: GatewaySpec` — a ficha do gateway: `key` (chave curta: minúsculas, dígitos e `_`, 2 a 20 caracteres; é o nome da pasta, vai na URL `/webhooks/<key>` e na coluna `charges.gateway`), `display_name`, `methods` (formas de pagamento aceitas) e `supports_simulation` (se oferece pagamento simulado em teste).
+   - `spec: GatewaySpec` — a ficha do gateway: `key` (chave curta: minúsculas, dígitos e `_`, 2 a 20 caracteres; é o nome da pasta, vai na URL `/webhooks/<key>` e na coluna `charges.gateway`), `display_name`, `methods` (formas de pagamento aceitas), `supports_simulation` (se oferece pagamento simulado em teste) e onde moram os segredos dele, para a limpeza do Sentry (seção 10): `sensitive_query_params` (parâmetros da URL), `sensitive_headers` (cabeçalhos, em minúsculas) e `secret_patterns` (formato das chaves, como expressão regular).
    - `is_test_mode: bool` — se está ligado a um ambiente de teste (na AbacatePay, chave `abc_dev_`).
    - `create_charge(ChargeRequest) -> CreatedCharge`, `get_charge_status(id) -> ChargeSnapshot`, `simulate_payment(id)`.
    - `verify_webhook(WebhookRequest) -> PaymentEvent` — recebe o corpo bruto, os cabeçalhos e os parâmetros da URL; prova que o aviso veio do gateway e o traduz. Recusa com `WebhookRejected` (vira `401`) ou `MalformedWebhook` (vira `400`). É assíncrono para comportar gateways que confirmam a origem consultando a própria API.
@@ -206,8 +206,13 @@ Ambos os processos inicializam o Sentry com uma tag `process=bot|receiver`.
 
 | Mudança | O que se edita |
 |---|---|
-| Novo gateway para uma forma que já existe (ex.: Asaas para PIX) | Pasta nova `adapters/gateways/<key>/`; uma linha em `installed.py`; o kit dele na bateria de contrato; as variáveis dele no `.env.example`. Nada no núcleo, na rota ou na reconciliação. Para torná-lo o padrão: `PIX_GATEWAY=<key>`. |
+| Novo gateway para uma forma que já existe (ex.: Asaas para PIX) | Pasta nova `adapters/gateways/<key>/`, com a ficha declarando onde moram os segredos dele; uma linha em `installed.py`; o kit dele na bateria de contrato; as variáveis dele no `.env.example`. Nada no núcleo, na rota, na reconciliação ou na limpeza do Sentry. Para torná-lo o padrão: `PIX_GATEWAY=<key>`. |
 | Nova forma de pagamento (ex.: cartão) | Além do acima: um valor novo em `PaymentMethod`, uma variante nova de instruções de pagamento ao lado de `PixInstructions`, o jeito de mostrá-la no bot e onde guardá-la na cobrança (coluna nova, acréscimo simples). Confirmar, entregar, reconciliar e receber aviso não mudam. |
+
+**Regras de operação:**
+
+- Todo gateway instalado precisa estar configurado para o programa subir, mesmo o que não é padrão de nenhuma forma de pagamento.
+- Trocar o padrão (`PIX_GATEWAY`) é seguro: as cobranças antigas continuam no gateway que as criou. Tirar da lista de instalados um gateway com cobranças pendentes não é: até ele voltar, os avisos dele recebem `404`, a reconciliação pula essas cobranças, "verificar" e "simular" respondem que não conseguem verificar agora, e uma nova compra do mesmo produto fecha o pedido antigo como `EXPIRED` (seção 8.1, decisão 18). A cobrança antiga fica como está: se o gateway voltar e ela tiver sido paga, a entrega acontece como pagamento tardio.
 
 **Fica de fora de propósito:** campos na ficha para recursos que este projeto não tem (vários vendedores, credencial por vendedor, divisão de valores entre recebedores, painel administrativo, chaves de liga/desliga). A ficha cresce quando uma necessidade concreta aparecer.
 
@@ -245,7 +250,7 @@ PENDING_PAYMENT ──pago──► PAID ──entregue──► DELIVERED
       └──expirou──► EXPIRED ┘ (pagamento tardio confirmado: dinheiro recebido vira entrega)
 ```
 
-Transições inválidas levantam erro de domínio. `DELIVERED` é terminal.
+Transições inválidas levantam erro de domínio. `DELIVERED` é terminal. `EXPIRED` quer dizer "não pago": cobre a expiração dita pelo gateway e também a cobrança com status inesperado ou parada (seções 8.1 e 8.5, decisão 18); a palavra original do gateway fica em `charges.gateway_status`.
 
 **Migrações:** Alembic, uma migração inicial com todo o esquema; `downgrade` funcional; o catálogo é carregado por `seed.py` (idempotente, por `slug`), não por migração — esquema e dado separados.
 
@@ -254,7 +259,7 @@ Transições inválidas levantam erro de domínio. `DELIVERED` é terminal.
 ### 8.1 Criar pedido e cobrança (`PlaceOrder`)
 
 1. Upsert do `customer` pelo `telegram_user_id`.
-2. Se já existe pedido `PENDING_PAYMENT` do mesmo comprador para o mesmo produto: se a cobrança ainda está dentro da validade, devolve esse (mesmo PIX). Se já passou do `expiresAt`, **quem decide é o gateway da cobrança, não o nosso relógio**: consulta o status normalizado (`CheckPayment`) — `PAID` → confirma e entrega (e avisa o comprador que ele já tem o produto); `EXPIRED` → pedido `EXPIRED` e segue para o passo 3; ainda `PENDING` → devolve o mesmo.
+2. Se já existe pedido `PENDING_PAYMENT` do mesmo comprador para o mesmo produto: se a cobrança ainda está dentro da validade, devolve esse (mesmo PIX). Se já passou do `expiresAt`, **quem decide é o gateway da cobrança, não o nosso relógio** (a única exceção é o gateway ter saído da lista de instalados): consulta o status normalizado (`CheckPayment`) — `PAID` → confirma e entrega (e avisa o comprador que ele já tem o produto); `EXPIRED` → pedido `EXPIRED` e segue para o passo 3; `UNEXPECTED` → pedido `EXPIRED` com alerta no Sentry e segue para o passo 3 (decisão 18); ainda `PENDING` → devolve o mesmo. Se o gateway da cobrança não está mais instalado: pedido `EXPIRED` com alerta, a cobrança fica como está, e segue para o passo 3 no gateway padrão.
 3. Transação 1: cria `order` (`PENDING_PAYMENT`, `amount_cents` = preço atual). Conflito no índice único parcial (clique duplo concorrente) → recarrega e devolve o existente.
 4. **Fora de transação:** `registry.for_method(PIX).create_charge(ChargeRequest(method=PIX, amount, external_id=order.id, description, expires_in_seconds))`. Nunca segurar transação aberta durante chamada HTTP.
 5. Transação 2: grava `charge` com a chave do gateway que a criou, o status normalizado e a palavra original.
@@ -292,8 +297,9 @@ Uma rota só, igual para todos os gateways. Ordem obrigatória:
 
 ### 8.5 Reconciliação (laço no `receiver`, a cada 60 s)
 
-- Pedidos `PENDING_PAYMENT` cuja cobrança está com status normalizado `PENDING` e foi criada há mais de 1 min, de qualquer gateway → `get_charge_status` no **gateway que criou a cobrança** (`registry.get(charge.gateway)`), agindo pelo status normalizado (a tradução fica no adaptador de cada gateway; a da AbacatePay está na seção 9). O pedido só vira `EXPIRED` quando o **gateway** diz que a cobrança expirou — nunca pelo nosso relógio. Assim, um pagamento feito no limite da validade é visto pela reconciliação mesmo sem webhook.
-  - Cobrança que continua `PENDING` no gateway mais de 1 h depois do `expiresAt` → alerta no Sentry e sai da fila (status local `STALE`), para não consultar para sempre.
+- Pedidos `PENDING_PAYMENT` cuja cobrança está com status normalizado `PENDING` e foi criada há mais de 1 min, de qualquer gateway → `get_charge_status` no **gateway que criou a cobrança** (`registry.get(charge.gateway)`), agindo pelo status normalizado (a tradução fica no adaptador de cada gateway; a da AbacatePay está na seção 9). O pedido não vira `EXPIRED` pelo nosso relógio quando a validade acaba: só quando o **gateway** diz que a cobrança expirou, ou nos dois casos abaixo. Assim, um pagamento feito no limite da validade é visto pela reconciliação mesmo sem webhook.
+  - Status `UNEXPECTED` → alerta no Sentry, nenhuma entrega, a cobrança sai da fila e o pedido vira `EXPIRED` (não pago), para não travar a recompra (decisão 18).
+  - Cobrança que continua `PENDING` no gateway mais de 1 h depois do `expiresAt` → alerta no Sentry, sai da fila (status local `STALE`), para não consultar para sempre, e o pedido vira `EXPIRED` (decisão 18).
   - Cobrança de um gateway que não está mais instalado → alerta no Sentry, a cobrança fica como está e a rodada segue com as demais.
 - Pedidos `PAID` não entregues com `delivery_attempts < 5` → `DeliverOrder`.
 - Lotes limitados (ex.: 50 por rodada), `SKIP LOCKED` para permitir mais de uma instância.
@@ -301,7 +307,7 @@ Uma rota só, igual para todos os gateways. Ordem obrigatória:
 
 ### 8.6 Botões do bot
 
-- **"🔄 Já paguei — verificar":** chama `CheckPayment` (mesma lógica da reconciliação, para um pedido).
+- **"🔄 Já paguei — verificar":** chama `CheckPayment` (mesma lógica da reconciliação, para um pedido). Num pedido já `EXPIRED`, ainda consulta o gateway da cobrança: `PAID` → confirma e entrega como pagamento tardio; qualquer outro status → responde "este PIX expirou" e oferece recompra. Assim um pagamento tardio não se perde quando o aviso não chega e a cobrança já saiu da fila da reconciliação.
 - **"🧪 Simular pagamento":** visível só quando o gateway da cobrança oferece simulação (`supports_simulation`) e está em modo de teste (na AbacatePay, chave `abc_dev_`). Chama `simulate_payment` nesse gateway e responde "Pagamento simulado, aguardando confirmação…". **Não** marca nada localmente: a confirmação vem pelo caminho real (aviso ou reconciliação).
 
 ## 9. Integração AbacatePay — contrato verificado em 09/12/2026 (API v2)
@@ -320,7 +326,7 @@ Tudo nesta seção vive em `adapters/gateways/abacatepay/` (chave `abacatepay`, 
   | `PENDING` | `PENDING` | nenhum (aguarda) | |
   | `PAID` | `PAID` | `ConfirmPayment` + `DeliverOrder` | Único status que libera entrega em PIX (a documentação diz que PIX/boleto pagos chegam como `PAID`; `APPROVED` é do cartão). |
   | `EXPIRED`, `CANCELLED`, `FAILED` | `EXPIRED` | `EXPIRED` (não pago) | Comprador avisado, pode recomprar. |
-  | `APPROVED`, `REDEEMED`, `UNDER_DISPUTE`, `REFUNDED` ou qualquer valor desconhecido | `UNEXPECTED` | nenhuma entrega; palavra original gravada em `charges.gateway_status` | Alerta no Sentry; a cobrança sai da fila de reconciliação (só cobranças com status normalizado `PENDING` são consultadas). Reembolso/disputa estão fora do escopo. |
+  | `APPROVED`, `REDEEMED`, `UNDER_DISPUTE`, `REFUNDED` ou qualquer valor desconhecido | `UNEXPECTED` | `EXPIRED` (não pago), nenhuma entrega; palavra original gravada em `charges.gateway_status` | Alerta no Sentry; a cobrança sai da fila de reconciliação (só cobranças com status normalizado `PENDING` são consultadas). Um pagamento confirmado depois ainda é entregue (pagamento tardio). Reembolso/disputa estão fora do escopo. |
 
   O primeiro passo da implementação, havendo chave de teste, é um teste exploratório contra o sandbox real para confirmar esta tabela, o comportamento de `externalId` repetido e a CLI (seção 17).
 - Webhook: envelope `{id, event, apiVersion: 2, devMode, data}`; em `transparent.completed`, `data.transparent.{id, amount, status, metadata, externalId}`. Segredo em `X-Webhook-Secret` e `?webhookSecret=`; assinatura HMAC-SHA256 base64 em `X-Webhook-Signature`. Reenvio em 5xx/408/429/timeout; 4xx não reenvia; `410` desativa o webhook.
@@ -331,7 +337,7 @@ Tudo nesta seção vive em `adapters/gateways/abacatepay/` (chave `abacatepay`, 
   4. **Tradução para `PaymentEvent`:** `gateway="abacatepay"`; `is_payment_notice` verdadeiro só para `transparent.completed`; `test_mode` = `devMode`; `data.transparent.{id, externalId, amount}` → id da cobrança, `external_id`, valor.
 - Configuração própria do adaptador: lê `ABACATEPAY_API_KEY` e `ABACATEPAY_WEBHOOK_SECRET` (mínimo de 32 caracteres) na partida; o núcleo não conhece essas variáveis.
 - CLI: `abacatepay login --key <chave>`; `abacatepay listen --forward-to "<url>?webhookSecret=<segredo>"`. Segundo a documentação da CLI, ela encaminha cada evento com o mesmo `X-Webhook-Signature` válido da produção (mesma chave pública), mas **não** adiciona o segredo — por isso ele vai na URL do `--forward-to`. Consequência: o verificador exige as duas provas também localmente, sem exceção para o modo teste. Só eventos de Modo Teste chegam pela CLI.
-- Cliente próprio (httpx assíncrono): timeouts explícitos, novas tentativas só em leituras e em erros de rede/5xx, erros da API mapeados para exceções de domínio (`GatewayUnavailable`, `GatewayRejected`).
+- Cliente próprio (httpx assíncrono): timeouts explícitos, novas tentativas só em leituras e em erros de rede/5xx, erros da API mapeados para as exceções comuns das portas (`GatewayUnavailable`, `GatewayRejected`).
 
 ## 10. Monitoramento (Sentry)
 
@@ -339,7 +345,7 @@ Tudo nesta seção vive em `adapters/gateways/abacatepay/` (chave `abacatepay`, 
 - Padrão Sentry: erros + rastreamento de desempenho + logs, com `environment` e `release` (versão do pacote / SHA do commit).
 - Integrações: FastAPI no `receiver`; no `bot`, manipulador de erros do aiogram que captura exceções não tratadas.
 - Eventos de negócio enviados explicitamente: divergência de valor, pagamento tardio, entrega falhou 5 vezes, falha de autenticação de webhook (como aviso, com agregação).
-- **Proteção de dados:** `send_default_pii=False`; `before_send` remove `webhookSecret` de URLs/parâmetros, cabeçalhos `X-Webhook-Secret`/`Authorization`, e qualquer chave `abc_*`; log de acesso do servidor HTTP sem query string na rota de webhook. Contexto do evento com `order_id` (não é dado pessoal), nunca nome ou usuário do Telegram.
+- **Proteção de dados:** `send_default_pii=False`; `before_send` remove os segredos que cada gateway instalado declara na ficha (parâmetros da URL, cabeçalhos e formato das chaves — seção 6.4; na AbacatePay, `webhookSecret`, `X-Webhook-Secret` e chaves `abc_*`), mais os cabeçalhos `Authorization` e `Cookie` de qualquer requisição; o código de observabilidade não nomeia nenhum gateway. Log de acesso do servidor HTTP sem query string nas rotas de aviso. Contexto do evento com `order_id` (não é dado pessoal), nunca nome ou usuário do Telegram.
 - Rota de diagnóstico `GET /debug/sentry` habilitada apenas com `ENABLE_DEBUG_ROUTES=true`, para demonstrar a captura.
 
 ## 11. Estratégia de testes (TDD)
@@ -356,9 +362,9 @@ Fluxo de git que preserva essa prova sem deixar a `main` vermelha:
 
 | Nível | O que cobre | Ferramentas |
 |---|---|---|
-| Domínio | Máquina de estados (transições válidas parametrizadas, inválidas levantam erro); `Money` (formatação `R$ 19,90`, propriedade ida-e-volta); verificador de assinatura (propriedade: assinatura do corpo confere; qualquer byte alterado não confere) | pytest, Hypothesis |
+| Domínio e funções puras | Máquina de estados (transições válidas parametrizadas, inválidas levantam erro); `Money` (formatação `R$ 19,90`, propriedade ida-e-volta); no adaptador da AbacatePay, tradução de status e verificador de assinatura (propriedade: assinatura do corpo confere; qualquer byte alterado não confere) | pytest, Hypothesis |
 | Serviços (a maior parte) | `PlaceOrder` (reaproveita pendente, clique duplo, falha do gateway), `ConfirmPayment` (idempotência: N avisos → 1 entrega; pagamento tardio; divergência de valor), `DeliverOrder` (falha, limite de tentativas, bloqueio do comprador), `Reconcile` | falsos em memória (`FakeGateway`, `InMemoryUnitOfWork`, `FakeNotifier`) |
-| Contrato de gateway | A mesma bateria para todo gateway instalado: ficha aceita pelo catálogo; status desconhecido vira `UNEXPECTED` e nunca `STALE`; aviso autêntico vira `PaymentEvent` com a chave do gateway; segredo errado é recusado; aviso autêntico malformado é recusado como malformado; a cobrança criada traz as instruções da forma pedida. Falha se houver gateway instalado sem kit de contrato | pytest parametrizado sobre os gateways instalados, com um kit de teste por gateway; respx |
+| Contrato de gateway | A mesma bateria para todo gateway instalado: ficha aceita pelo catálogo; status desconhecido vira `UNEXPECTED` e nunca `STALE`; aviso autêntico vira `PaymentEvent` com a chave do gateway; segredo errado é recusado; aviso autêntico malformado é recusado como malformado; a cobrança criada traz as instruções da forma pedida; os segredos declarados na ficha somem do evento enviado ao Sentry. Falha se houver gateway instalado sem kit de contrato | pytest parametrizado sobre os gateways instalados, com um kit de teste por gateway; respx |
 | Integração | Repositórios Postgres reais (inclui concorrência: duas confirmações simultâneas → uma transição; índice único parcial); migração sobe/desce/sobe; cliente AbacatePay contra HTTP simulado com payloads copiados da documentação; rota de aviso genérica (404 gateway desconhecido, 401 aviso recusado, 400 malformado, 200 repetido, 200 evento ignorado, 500 com banco fora) e a ligação dela com o verificador real da AbacatePay (segredo pela URL, segredo errado, assinatura errada) | testcontainers (Postgres), respx, httpx `AsyncClient` |
 | Ponta a ponta (opcional) | Chave real de teste da AbacatePay + CLI `listen` + `receiver` real + Postgres; Telegram substituído por servidor falso local; cria cobrança → simula → aviso chega → pedido `DELIVERED` e mensagem enviada ao Telegram falso | marcador `e2e`, roda só com segredo disponível |
 
@@ -433,6 +439,7 @@ Python 3.12 · uv 0.14 (dependências e lockfile) · aiogram 3.34 · FastAPI 0.1
 15. Sem prazo fixo: escopo completo, construído em fatias de ponta a ponta.
 16. Gateways plugáveis (seção 6.4): contrato único + catálogo explícito montado na raiz de composição. Acrescentar um gateway é criar uma pasta e incluí-la na lista de instalados, sem editar núcleo, rota ou reconciliação. Preferido a manter um gateway fixo (mais barato hoje, mas cada gateway novo editaria domínio, serviços e rota) e a um registro global preenchido por importação (estado global, mais difícil de testar).
 17. O núcleo conhece formas de pagamento, não gateways: status normalizado e tipos comuns sem campo de gateway específico; a tradução de status e de avisos fica no adaptador de cada gateway.
+18. Cobrança com status inesperado (`UNEXPECTED`) ou parada (`STALE`), ou de um gateway que saiu da lista de instalados quando o comprador tenta comprar de novo, fecha o pedido como `EXPIRED` (não pago), com alerta no Sentry e sem mensagem ao comprador, para não travar a recompra. Pagamento confirmado depois ainda é entregue (decisão 5). No caso `STALE` quem decide é o nosso relógio — exceção à decisão 12.
 
 ## 17. Deixado para quem constrói
 
