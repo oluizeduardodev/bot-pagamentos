@@ -1,7 +1,7 @@
 # Bot de pagamentos PIX (sandbox) — Desenho
 
 - **Data:** 2026-12-09
-- **Status:** aprovado em 2026-12-18. O andamento da implementação está no [README](../README.md).
+- **Status:** aprovado em 2026-12-18; revisado em 2026-12-28 (gateways plugáveis, seção 6.4). O andamento da implementação está no [README](../README.md).
 
 ---
 
@@ -136,17 +136,17 @@ Ambos os processos inicializam o Sentry com uma tag `process=bot|receiver`.
 
 | Camada | Conteúdo | Regra |
 |---|---|---|
-| `domain` | `Product`, `Customer`, `Order` (máquina de estados), `Charge`, `Money` (centavos), erros de domínio | Sem I/O, sem importar framework. |
-| `services` | Casos de uso: `PlaceOrder`, `ConfirmPayment`, `DeliverOrder`, `Reconcile`, `CheckPayment`, `SimulatePayment`, `ListOrders` | Dependem só de `ports`. |
-| `ports` | `typing.Protocol`: `PaymentGateway`, `Notifier`, `UnitOfWork` (com repositórios) | O "encaixe" — é onde a POO tem função real. |
-| `adapters` | `abacatepay` (cliente httpx + verificação de webhook), `postgres` (SQLAlchemy + UoW), `telegram` (Notifier com aiogram) | Únicas peças que falam com o mundo externo. |
+| `domain` | `Product`, `Customer`, `Order` (máquina de estados), `Charge` (com o status normalizado `ChargeStatus`), `PaymentMethod`, `Money` (centavos), erros de domínio | Sem I/O, sem importar framework. Não conhece nenhum gateway pelo nome. |
+| `services` | Casos de uso: `PlaceOrder`, `ConfirmPayment`, `DeliverOrder`, `Reconcile`, `CheckPayment`, `SimulatePayment`, `ListOrders`; `GatewayRegistry` (catálogo dos gateways instalados) | Dependem só de `ports`. Nunca decidem nada pelo nome de um gateway. |
+| `ports` | `typing.Protocol`: `PaymentGateway` (com sua ficha `GatewaySpec`), `Notifier`, `UnitOfWork` (com repositórios); tipos de fronteira comuns a todos os gateways (`ChargeRequest`, `CreatedCharge`, `ChargeSnapshot`, `WebhookRequest`, `PaymentEvent`) | O "encaixe" — é onde a POO tem função real. |
+| `adapters` | `gateways/abacatepay` (cliente httpx, tradução de status e verificação de avisos), `postgres` (SQLAlchemy + UoW), `telegram` (Notifier com aiogram) | Únicas peças que falam com o mundo externo. |
 | `bot`, `receiver` | Pontos de entrada finos: traduzem Telegram/HTTP em chamadas de serviço | Sem regra de negócio. |
 
 **Justificativa das abstrações** (seguindo *Architecture Patterns with Python*, de Percival e Gregory: uma abstração só entra quando há um motivo concreto):
-- `PaymentGateway` como Protocol: existe uma variação real (AbacatePay real × falso em memória nos testes; Asaas como plano B documentado).
+- `PaymentGateway` como Protocol + `GatewayRegistry`: existe variação real — AbacatePay real × falso em memória nos testes; Asaas como plano B documentado; e o nome do projeto prevê cartão e cripto. O que muda de um gateway para outro é o algoritmo de cobrar, consultar e autenticar avisos (padrão **Estratégia**); o catálogo escolhe a estratégia pela chave gravada na cobrança ou pela forma de pagamento (padrão **Registro**). Detalhes na seção 6.4.
 - Repositórios + `UnitOfWork`: necessários porque a confirmação de pagamento exige transação com bloqueio de linha (concorrência webhook × reconciliação × botão "verificar"), e porque a maior parte dos testes roda nos serviços com falsos em memória — sem banco.
 - `Notifier`: a entrega é disparada pelo `receiver`, que não tem o dispatcher do bot; e os testes precisam observar o que foi enviado.
-- Nada além disso: sem barramento de mensagens, sem CQRS, sem fábricas abstratas.
+- Nada além disso: sem barramento de mensagens, sem CQRS, sem fábricas abstratas, sem registro global preenchido por efeito colateral de importação.
 
 ### 6.3 Estrutura de pastas (proposta)
 
@@ -156,15 +156,22 @@ Ambos os processos inicializam o Sentry com uma tag `process=bot|receiver`.
 │   ├── domain/
 │   ├── services/
 │   ├── ports.py
-│   ├── adapters/{abacatepay,postgres,telegram}/
+│   ├── adapters/
+│   │   ├── gateways/
+│   │   │   ├── plugin.py       # GatewayPlugin: a ficha + como construir o gateway
+│   │   │   ├── installed.py    # INSTALLED_GATEWAYS: a lista explícita de gateways instalados
+│   │   │   └── abacatepay/     # spec, status, webhook, client, plugin
+│   │   ├── postgres/
+│   │   └── telegram/
 │   ├── bot/            # main.py, handlers.py, keyboards.py, texts.py
 │   ├── receiver/       # main.py (FastAPI), webhooks.py, reconciler.py
+│   ├── bootstrap.py    # raiz de composição: constrói os gateways e o catálogo
 │   ├── config.py       # pydantic-settings
 │   ├── observability.py# init do Sentry + limpeza de dados sensíveis
 │   └── seed.py         # carga idempotente do catálogo
 ├── migrations/         # Alembic
 ├── tests/
-│   ├── unit/  services/  integration/  e2e/
+│   ├── unit/  services/  contract/  integration/  e2e/
 │   ├── fakes.py  strategies.py  conftest.py
 │   └── fixtures/abacatepay/   # payloads de contrato copiados da documentação
 ├── Dockerfile  compose.yaml  Makefile
@@ -172,6 +179,37 @@ Ambos os processos inicializam o Sentry com uma tag `process=bot|receiver`.
 ├── docs/design.md
 ├── pyproject.toml  uv.lock  .env.example  README.md
 ```
+
+### 6.4 Gateways plugáveis (aberto para extensão, fechado para modificação)
+
+**Objetivo:** acrescentar um gateway de pagamento sem editar o núcleo (`domain`, `services`, `ports`), a rota de avisos nem a reconciliação. É o princípio aberto/fechado aplicado com dois padrões: **Estratégia** (cada gateway é uma implementação de `PaymentGateway`) e **Registro** (o `GatewayRegistry` escolhe qual usar).
+
+**As peças:**
+
+1. **Contrato único** (`ports.PaymentGateway`), que todo gateway cumpre:
+   - `spec: GatewaySpec` — a ficha do gateway: `key` (chave curta: minúsculas, dígitos e `_`, 2 a 20 caracteres; é o nome da pasta, vai na URL `/webhooks/<key>` e na coluna `charges.gateway`), `display_name`, `methods` (formas de pagamento aceitas) e `supports_simulation` (se oferece pagamento simulado em teste).
+   - `is_test_mode: bool` — se está ligado a um ambiente de teste (na AbacatePay, chave `abc_dev_`).
+   - `create_charge(ChargeRequest) -> CreatedCharge`, `get_charge_status(id) -> ChargeSnapshot`, `simulate_payment(id)`.
+   - `verify_webhook(WebhookRequest) -> PaymentEvent` — recebe o corpo bruto, os cabeçalhos e os parâmetros da URL; prova que o aviso veio do gateway e o traduz. Recusa com `WebhookRejected` (vira `401`) ou `MalformedWebhook` (vira `400`). É assíncrono para comportar gateways que confirmam a origem consultando a própria API.
+2. **Tipos comuns:** `ChargeRequest` (forma de pagamento, valor, `external_id`, descrição, validade), `CreatedCharge` (com `instructions`: hoje só a variante `PixInstructions`, que traz o copia-e-cola e o QR Code), `ChargeSnapshot` e `PaymentEvent` (id do evento, se é aviso de pagamento, se veio do ambiente de teste, id da cobrança, `external_id`, valor). **Regra: nenhum tipo comum recebe campo de um gateway específico.** Uma necessidade particular fica dentro da pasta do gateway. Se um tipo comum começar a acumular campos com nome de gateway, o núcleo voltou a depender deles.
+3. **Status normalizado:** cada gateway traduz suas palavras para `ChargeStatus` — `PENDING`, `PAID`, `EXPIRED` ou `UNEXPECTED` (o quinto valor, `STALE`, é só local: nenhum gateway o produz). A tabela de tradução fica no adaptador (a da AbacatePay está na seção 9). A cobrança guarda o status normalizado, para decidir, e a palavra original do gateway, para auditoria.
+4. **Uma pasta por gateway** (`adapters/gateways/<key>/`), com tudo que é dele: ficha, cliente HTTP, tabela de status, verificador de avisos, configuração (lê as próprias variáveis de ambiente, com o prefixo do gateway) e um `PLUGIN` que diz como construí-lo.
+5. **Lista de instalados explícita** (`adapters/gateways/installed.py`): uma tupla de `GatewayPlugin`. A raiz de composição (`bootstrap.py`) constrói cada gateway da lista e monta o `GatewayRegistry`. Não há registro global nem inscrição por efeito colateral de importação: o catálogo é um objeto comum, criado uma vez e entregue aos serviços em `Deps` — nos testes, monta-se um catálogo com falsos.
+6. **Catálogo que recusa configuração incoerente na partida:** o `GatewayRegistry` recusa lista vazia, chave repetida, chave fora do formato, gateway sem forma de pagamento, forma de pagamento sem gateway padrão e padrão que aponta para gateway desconhecido ou que não aceita aquela forma. O programa não sobe com configuração incoerente.
+7. **Núcleo que só pergunta ao catálogo:** uma compra usa `registry.for_method(forma)` — o gateway padrão daquela forma, definido por configuração (`PIX_GATEWAY`). Consulta, reconciliação, simulação e avisos usam `registry.get(charge.gateway)` — **o gateway que criou a cobrança**, mesmo que o padrão tenha mudado depois.
+8. **Rota de aviso genérica:** `POST /webhooks/{gateway}`; chave desconhecida → `404`; o resto do fluxo é igual para todos (seção 8.2).
+9. **Bateria de contrato** (`tests/contract/`): os mesmos testes rodam para todo gateway instalado, e um teste falha se houver gateway instalado sem kit de contrato.
+
+**O núcleo conhece formas de pagamento, não gateways.** Formas de pagamento (PIX hoje; cartão ou cripto no futuro) são decisão de produto: poucas, estáveis, e mudam o que o comprador vê. Gateways são detalhe de integração: muitos e trocáveis.
+
+**O que custa cada extensão:**
+
+| Mudança | O que se edita |
+|---|---|
+| Novo gateway para uma forma que já existe (ex.: Asaas para PIX) | Pasta nova `adapters/gateways/<key>/`; uma linha em `installed.py`; o kit dele na bateria de contrato; as variáveis dele no `.env.example`. Nada no núcleo, na rota ou na reconciliação. Para torná-lo o padrão: `PIX_GATEWAY=<key>`. |
+| Nova forma de pagamento (ex.: cartão) | Além do acima: um valor novo em `PaymentMethod`, uma variante nova de instruções de pagamento ao lado de `PixInstructions`, o jeito de mostrá-la no bot e onde guardá-la na cobrança (coluna nova, acréscimo simples). Confirmar, entregar, reconciliar e receber aviso não mudam. |
+
+**Fica de fora de propósito:** campos na ficha para recursos que este projeto não tem (vários vendedores, credencial por vendedor, divisão de valores entre recebedores, painel administrativo, chaves de liga/desliga). A ficha cresce quando uma necessidade concreta aparecer.
 
 ## 7. Modelo de dados (PostgreSQL)
 
@@ -191,8 +229,9 @@ Convenções: `snake_case`, tabelas no plural, `TIMESTAMPTZ` em todas as datas, 
 - Índice para a reconciliação: `(status, created_at)`.
 
 **`charges`** — a cobrança na empresa de pagamentos (1 pedido : 0..1 cobrança)
-- `id` UUID PK · `order_id` FK→orders `uq` · `gateway` VARCHAR(20) · `gateway_charge_id` VARCHAR(64) · `status` VARCHAR(20) (espelho do status do gateway, mais o status local `STALE`) · `amount_cents` INTEGER · `br_code` TEXT · `expires_at` TIMESTAMPTZ · `created_at` · `updated_at`
+- `id` UUID PK · `order_id` FK→orders `uq` · `gateway` VARCHAR(20) (chave do gateway que criou a cobrança) · `gateway_charge_id` VARCHAR(64) · `status` VARCHAR(20) `ck in ('PENDING','PAID','EXPIRED','UNEXPECTED','STALE')` (status normalizado — seção 6.4; `STALE` é local) · `gateway_status` VARCHAR(40) (palavra original do gateway, para auditoria) · `amount_cents` INTEGER · `br_code` TEXT (instruções do PIX; uma forma de pagamento nova ganha coluna própria) · `expires_at` TIMESTAMPTZ · `created_at` · `updated_at`
 - `uq_charges_gateway_charge` em `(gateway, gateway_charge_id)`.
+- Índice para a reconciliação: `(status, created_at)`. A reconciliação procura `status = 'PENDING'` sem saber de qual gateway a cobrança é — por isso o status gravado é o normalizado, e não a palavra de cada gateway.
 
 **`webhook_events`** — registro de avisos recebidos (descarte de repetidos e auditoria)
 - PK `(gateway, event_id)` · `event_type` VARCHAR(60) · `received_at` · `processed_at` NULL · `outcome` VARCHAR(30) · `payload` JSONB
@@ -215,27 +254,27 @@ Transições inválidas levantam erro de domínio. `DELIVERED` é terminal.
 ### 8.1 Criar pedido e cobrança (`PlaceOrder`)
 
 1. Upsert do `customer` pelo `telegram_user_id`.
-2. Se já existe pedido `PENDING_PAYMENT` do mesmo comprador para o mesmo produto: se a cobrança ainda está dentro da validade, devolve esse (mesmo PIX). Se já passou do `expiresAt`, **quem decide é a AbacatePay, não o nosso relógio**: consulta o status (`CheckPayment`) — `PAID` → confirma e entrega (e avisa o comprador que ele já tem o produto); `EXPIRED`/`CANCELLED`/`FAILED` → pedido `EXPIRED` e segue para o passo 3; ainda `PENDING` → devolve o mesmo.
+2. Se já existe pedido `PENDING_PAYMENT` do mesmo comprador para o mesmo produto: se a cobrança ainda está dentro da validade, devolve esse (mesmo PIX). Se já passou do `expiresAt`, **quem decide é o gateway da cobrança, não o nosso relógio**: consulta o status normalizado (`CheckPayment`) — `PAID` → confirma e entrega (e avisa o comprador que ele já tem o produto); `EXPIRED` → pedido `EXPIRED` e segue para o passo 3; ainda `PENDING` → devolve o mesmo.
 3. Transação 1: cria `order` (`PENDING_PAYMENT`, `amount_cents` = preço atual). Conflito no índice único parcial (clique duplo concorrente) → recarrega e devolve o existente.
-4. **Fora de transação:** `gateway.create_pix_charge(amount, external_id=order.id, expires_in, metadata={"order_id": ...})`. Nunca segurar transação aberta durante chamada HTTP.
-5. Transação 2: grava `charge`.
+4. **Fora de transação:** `registry.for_method(PIX).create_charge(ChargeRequest(method=PIX, amount, external_id=order.id, description, expires_in_seconds))`. Nunca segurar transação aberta durante chamada HTTP.
+5. Transação 2: grava `charge` com a chave do gateway que a criou, o status normalizado e a palavra original.
 6. Se o passo 4 falhar: o pedido fica sem cobrança; o bot mostra erro amigável e o Sentry recebe o evento; um novo toque em "comprar" reaproveita o pedido e tenta criar a cobrança de novo.
-7. Resposta ao bot: QR Code (imagem `brCodeBase64` decodificada e enviada como foto), copia-e-cola e validade. Ao reexibir um pedido existente, mostra só o copia-e-cola (suficiente para pagar).
+7. Resposta ao bot: QR Code (imagem de `PixInstructions`, enviada como foto), copia-e-cola e validade. Ao reexibir um pedido existente, mostra só o copia-e-cola (suficiente para pagar).
 
-### 8.2 Receber aviso de pagamento (`POST /webhooks/abacatepay`)
+### 8.2 Receber aviso de pagamento (`POST /webhooks/{gateway}`)
 
-Ordem obrigatória:
+Uma rota só, igual para todos os gateways. Ordem obrigatória:
 
-1. Ler o **corpo bruto** (bytes), antes de qualquer parse.
-2. **Segredo:** ler `X-Webhook-Secret` ou, na falta, o parâmetro `webhookSecret` da URL (a CLI só envia na URL); comparar em tempo constante (`hmac.compare_digest`). Falhou → `401` (a AbacatePay não reenvia 4xx).
-3. **Assinatura:** HMAC-SHA256 do corpo bruto com a chave pública documentada da AbacatePay, base64, comparação em tempo constante com `X-Webhook-Signature`. Falhou → `401`.
-4. Parse tolerante do envelope (`id`, `event`, `devMode`, `data`) — modelo Pydantic com campos extras ignorados (a documentação pede para não validar o payload inteiro de forma rígida).
-5. `devMode` diferente do ambiente da nossa chave → registrar como `ignored_env_mismatch`, responder `200`.
+1. Procurar no catálogo o gateway da chave na URL. Chave desconhecida → `404`.
+2. Ler o **corpo bruto** (bytes), antes de qualquer parse.
+3. **Autenticidade e tradução, a cargo do gateway:** entregar a `verify_webhook` o corpo bruto, os cabeçalhos (nomes em minúsculas) e os parâmetros da URL. Origem não comprovada (`WebhookRejected`) → `401`. Origem comprovada mas corpo malformado (`MalformedWebhook`) → `400`, nada processado. Cada gateway prova a origem do seu jeito — o da AbacatePay exige segredo **e** assinatura (seção 9).
+4. O verificador devolve um `PaymentEvent` comum: o núcleo daqui em diante não vê nenhuma palavra do gateway.
+5. Evento de ambiente de teste num gateway de produção, ou o contrário (`test_mode` diferente de `is_test_mode`) → registrar como `ignored_env_mismatch`, responder `200`.
 6. Registrar em `webhook_events` (`ON CONFLICT DO NOTHING`). Já existia e foi processado → `200` sem reprocessar.
-7. Evento diferente de `transparent.completed` → registrar como `ignored`, `200`.
-8. **Não confiar no conteúdo:** consultar `gateway.get_charge_status(charge_id)` na API. Precisa ser `PAID`, e o valor tem que bater com `orders.amount_cents`. Divergência → `outcome='amount_mismatch'`, alerta no Sentry, `200` (reenviar não resolveria).
+7. Evento que não é aviso de pagamento (`is_payment_notice` falso) → registrar como `ignored`, `200`.
+8. **Não confiar no conteúdo:** consultar `get_charge_status` na API **do gateway que enviou o aviso**. O status normalizado precisa ser `PAID`, e o valor tem que bater com `orders.amount_cents`. Divergência → `outcome='amount_mismatch'`, alerta no Sentry, `200` (reenviar não resolveria).
 9. `ConfirmPayment` (8.3) e `DeliverOrder` (8.4).
-10. Responder `2xx` em bem menos que 30 s. Banco indisponível → `500` (a AbacatePay reenvia: 5 s, 5 min, 30 min… até ~18 h).
+10. Responder `2xx` em bem menos que 30 s. Banco indisponível → `500` (gateways reenviam em erro 5xx; a AbacatePay tenta em 5 s, 5 min, 30 min… até ~18 h).
 
 ### 8.3 Confirmar pagamento (`ConfirmPayment`)
 
@@ -253,8 +292,9 @@ Ordem obrigatória:
 
 ### 8.5 Reconciliação (laço no `receiver`, a cada 60 s)
 
-- Pedidos `PENDING_PAYMENT` cuja cobrança está com status local `PENDING` e foi criada há mais de 1 min → `gateway.get_charge_status`, aplicando a tabela de status da seção 9. O pedido só vira `EXPIRED` quando a **AbacatePay** diz que a cobrança expirou/foi cancelada/falhou — nunca pelo nosso relógio. Assim, um pagamento feito no limite da validade é visto pela reconciliação mesmo sem webhook.
-  - Cobrança que continua `PENDING` na AbacatePay mais de 1 h depois do `expiresAt` → alerta no Sentry e sai da fila (status local `STALE`), para não consultar para sempre.
+- Pedidos `PENDING_PAYMENT` cuja cobrança está com status normalizado `PENDING` e foi criada há mais de 1 min, de qualquer gateway → `get_charge_status` no **gateway que criou a cobrança** (`registry.get(charge.gateway)`), agindo pelo status normalizado (a tradução fica no adaptador de cada gateway; a da AbacatePay está na seção 9). O pedido só vira `EXPIRED` quando o **gateway** diz que a cobrança expirou — nunca pelo nosso relógio. Assim, um pagamento feito no limite da validade é visto pela reconciliação mesmo sem webhook.
+  - Cobrança que continua `PENDING` no gateway mais de 1 h depois do `expiresAt` → alerta no Sentry e sai da fila (status local `STALE`), para não consultar para sempre.
+  - Cobrança de um gateway que não está mais instalado → alerta no Sentry, a cobrança fica como está e a rodada segue com as demais.
 - Pedidos `PAID` não entregues com `delivery_attempts < 5` → `DeliverOrder`.
 - Lotes limitados (ex.: 50 por rodada), `SKIP LOCKED` para permitir mais de uma instância.
 - Efeito colateral útil: quem clona o projeto **sem** a CLI da AbacatePay ainda vê a compra concluir em até ~1 min.
@@ -262,27 +302,35 @@ Ordem obrigatória:
 ### 8.6 Botões do bot
 
 - **"🔄 Já paguei — verificar":** chama `CheckPayment` (mesma lógica da reconciliação, para um pedido).
-- **"🧪 Simular pagamento":** visível só quando a chave começa com `abc_dev_`. Chama `gateway.simulate_payment(charge_id)` e responde "Pagamento simulado, aguardando confirmação…". **Não** marca nada localmente: a confirmação vem pelo caminho real (aviso ou reconciliação).
+- **"🧪 Simular pagamento":** visível só quando o gateway da cobrança oferece simulação (`supports_simulation`) e está em modo de teste (na AbacatePay, chave `abc_dev_`). Chama `simulate_payment` nesse gateway e responde "Pagamento simulado, aguardando confirmação…". **Não** marca nada localmente: a confirmação vem pelo caminho real (aviso ou reconciliação).
 
 ## 9. Integração AbacatePay — contrato verificado em 09/12/2026 (API v2)
+
+Tudo nesta seção vive em `adapters/gateways/abacatepay/` (chave `abacatepay`, forma de pagamento PIX, com simulação). O núcleo não conhece nada daqui: recebe só os tipos comuns e o status normalizado da seção 6.4.
 
 - Base: `https://api.abacatepay.com/v2`, `Authorization: Bearer <chave>`. Ambiente definido pela chave (`abc_dev_` teste, `abc_prod_` produção).
 - Permissões da chave: `TRANSPARENT:CREATE` e `TRANSPARENT:READ`.
 - Criar PIX: `POST /transparents/create` com `{"method":"PIX","data":{"amount":<centavos ≥ 100>,"expiresIn":<≥ 300 s>,"description":...,"externalId":...,"metadata":{...}}}`. Resposta: `id` (`pix_char_...`), `status`, `brCode`, `brCodeBase64`, `expiresAt`, `devMode`.
 - Status: `GET /transparents/check?id=...` → `status` ∈ {PENDING, EXPIRED, CANCELLED, PAID, UNDER_DISPUTE, REFUNDED, REDEEMED, APPROVED, FAILED}, `expiresAt`.
 - Simular: `POST /transparents/simulate-payment?id=...` (só Modo Teste) → cobrança vira `PAID` e o webhook `transparent.completed` é disparado.
-- **Tabela de status (decisão conservadora — só `PAID` entrega):**
+- **Tabela de tradução de status** (no adaptador, `status.py`; decisão conservadora — só `PAID` entrega; comparação exata, em maiúsculas):
 
-  | Status da AbacatePay | Efeito no pedido | Observação |
-  |---|---|---|
-  | `PENDING` | nenhum (aguarda) | |
-  | `PAID` | `ConfirmPayment` + `DeliverOrder` | Único status que libera entrega em PIX (a documentação diz que PIX/boleto pagos chegam como `PAID`; `APPROVED` é do cartão). |
-  | `EXPIRED`, `CANCELLED`, `FAILED` | `EXPIRED` (não pago) | Comprador avisado, pode recomprar. |
-  | `APPROVED`, `REDEEMED`, `UNDER_DISPUTE`, `REFUNDED` ou qualquer valor desconhecido | nenhuma entrega; status gravado em `charges.status` | Alerta no Sentry; a cobrança sai da fila de reconciliação (só cobranças com status local `PENDING` são consultadas). Reembolso/disputa estão fora do escopo. |
+  | Status da AbacatePay | Status normalizado | Efeito no pedido | Observação |
+  |---|---|---|---|
+  | `PENDING` | `PENDING` | nenhum (aguarda) | |
+  | `PAID` | `PAID` | `ConfirmPayment` + `DeliverOrder` | Único status que libera entrega em PIX (a documentação diz que PIX/boleto pagos chegam como `PAID`; `APPROVED` é do cartão). |
+  | `EXPIRED`, `CANCELLED`, `FAILED` | `EXPIRED` | `EXPIRED` (não pago) | Comprador avisado, pode recomprar. |
+  | `APPROVED`, `REDEEMED`, `UNDER_DISPUTE`, `REFUNDED` ou qualquer valor desconhecido | `UNEXPECTED` | nenhuma entrega; palavra original gravada em `charges.gateway_status` | Alerta no Sentry; a cobrança sai da fila de reconciliação (só cobranças com status normalizado `PENDING` são consultadas). Reembolso/disputa estão fora do escopo. |
 
   O primeiro passo da implementação, havendo chave de teste, é um teste exploratório contra o sandbox real para confirmar esta tabela, o comportamento de `externalId` repetido e a CLI (seção 17).
 - Webhook: envelope `{id, event, apiVersion: 2, devMode, data}`; em `transparent.completed`, `data.transparent.{id, amount, status, metadata, externalId}`. Segredo em `X-Webhook-Secret` e `?webhookSecret=`; assinatura HMAC-SHA256 base64 em `X-Webhook-Signature`. Reenvio em 5xx/408/429/timeout; 4xx não reenvia; `410` desativa o webhook.
-- CLI: `abacatepay login --key <chave>`; `abacatepay listen --forward-to "<url>?webhookSecret=<segredo>"`. Segundo a documentação da CLI, ela encaminha cada evento com o mesmo `X-Webhook-Signature` válido da produção (mesma chave pública), mas **não** adiciona o segredo — por isso ele vai na URL do `--forward-to`. Consequência: a rota exige as duas provas também localmente, sem exceção para o modo teste. Só eventos de Modo Teste chegam pela CLI.
+- **Verificador de avisos** (`verify_webhook` da AbacatePay), nesta ordem:
+  1. **Segredo:** ler `x-webhook-secret` ou, na falta, o parâmetro `webhookSecret` da URL (a CLI só envia na URL); comparar em tempo constante (`hmac.compare_digest`). Falhou → `WebhookRejected` (`401`; a AbacatePay não reenvia 4xx).
+  2. **Assinatura:** HMAC-SHA256 do corpo bruto com a chave pública documentada da AbacatePay, base64, comparação em tempo constante com `x-webhook-signature`. Falhou → `WebhookRejected`.
+  3. **Parse tolerante** do envelope (`id`, `event`, `devMode`, `data`) — campos extras ignorados (a documentação pede para não validar o payload inteiro de forma rígida). JSON inválido ou sem `id`/`event` → `MalformedWebhook` (`400`).
+  4. **Tradução para `PaymentEvent`:** `gateway="abacatepay"`; `is_payment_notice` verdadeiro só para `transparent.completed`; `test_mode` = `devMode`; `data.transparent.{id, externalId, amount}` → id da cobrança, `external_id`, valor.
+- Configuração própria do adaptador: lê `ABACATEPAY_API_KEY` e `ABACATEPAY_WEBHOOK_SECRET` (mínimo de 32 caracteres) na partida; o núcleo não conhece essas variáveis.
+- CLI: `abacatepay login --key <chave>`; `abacatepay listen --forward-to "<url>?webhookSecret=<segredo>"`. Segundo a documentação da CLI, ela encaminha cada evento com o mesmo `X-Webhook-Signature` válido da produção (mesma chave pública), mas **não** adiciona o segredo — por isso ele vai na URL do `--forward-to`. Consequência: o verificador exige as duas provas também localmente, sem exceção para o modo teste. Só eventos de Modo Teste chegam pela CLI.
 - Cliente próprio (httpx assíncrono): timeouts explícitos, novas tentativas só em leituras e em erros de rede/5xx, erros da API mapeados para exceções de domínio (`GatewayUnavailable`, `GatewayRejected`).
 
 ## 10. Monitoramento (Sentry)
@@ -310,7 +358,8 @@ Fluxo de git que preserva essa prova sem deixar a `main` vermelha:
 |---|---|---|
 | Domínio | Máquina de estados (transições válidas parametrizadas, inválidas levantam erro); `Money` (formatação `R$ 19,90`, propriedade ida-e-volta); verificador de assinatura (propriedade: assinatura do corpo confere; qualquer byte alterado não confere) | pytest, Hypothesis |
 | Serviços (a maior parte) | `PlaceOrder` (reaproveita pendente, clique duplo, falha do gateway), `ConfirmPayment` (idempotência: N avisos → 1 entrega; pagamento tardio; divergência de valor), `DeliverOrder` (falha, limite de tentativas, bloqueio do comprador), `Reconcile` | falsos em memória (`FakeGateway`, `InMemoryUnitOfWork`, `FakeNotifier`) |
-| Integração | Repositórios Postgres reais (inclui concorrência: duas confirmações simultâneas → uma transição; índice único parcial); migração sobe/desce/sobe; cliente AbacatePay contra HTTP simulado com payloads copiados da documentação; rota de webhook (401 segredo, 401 assinatura, 200 repetido, 200 evento ignorado, 500 com banco fora) | testcontainers (Postgres), respx, httpx `AsyncClient` |
+| Contrato de gateway | A mesma bateria para todo gateway instalado: ficha aceita pelo catálogo; status desconhecido vira `UNEXPECTED` e nunca `STALE`; aviso autêntico vira `PaymentEvent` com a chave do gateway; segredo errado é recusado; aviso autêntico malformado é recusado como malformado; a cobrança criada traz as instruções da forma pedida. Falha se houver gateway instalado sem kit de contrato | pytest parametrizado sobre os gateways instalados, com um kit de teste por gateway; respx |
+| Integração | Repositórios Postgres reais (inclui concorrência: duas confirmações simultâneas → uma transição; índice único parcial); migração sobe/desce/sobe; cliente AbacatePay contra HTTP simulado com payloads copiados da documentação; rota de aviso genérica (404 gateway desconhecido, 401 aviso recusado, 400 malformado, 200 repetido, 200 evento ignorado, 500 com banco fora) e a ligação dela com o verificador real da AbacatePay (segredo pela URL, segredo errado, assinatura errada) | testcontainers (Postgres), respx, httpx `AsyncClient` |
 | Ponta a ponta (opcional) | Chave real de teste da AbacatePay + CLI `listen` + `receiver` real + Postgres; Telegram substituído por servidor falso local; cria cobrança → simula → aviso chega → pedido `DELIVERED` e mensagem enviada ao Telegram falso | marcador `e2e`, roda só com segredo disponível |
 
 - Bot: manipuladores finos; textos e teclados testados como funções puras; poucos testes de manipulador.
@@ -337,14 +386,15 @@ Fluxo de git que preserva essa prova sem deixar a `main` vermelha:
 
 ## 13. Configuração e segredos
 
-`pydantic-settings`, lido uma vez na inicialização. `.env.example` versionado; `.env` no `.gitignore`.
+`pydantic-settings`, lido uma vez na inicialização. `.env.example` versionado; `.env` no `.gitignore`. As variáveis de cada gateway (prefixadas com a chave dele) são lidas pela configuração do próprio gateway, na pasta dele; a configuração do núcleo só conhece `PIX_GATEWAY`.
 
 | Variável | Uso |
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | Token do @BotFather |
 | `DATABASE_URL` | `postgresql+asyncpg://...` |
-| `ABACATEPAY_API_KEY` | Chave `abc_dev_...` |
-| `ABACATEPAY_WEBHOOK_SECRET` | ≥ 32 caracteres aleatórios |
+| `PIX_GATEWAY` | Chave do gateway usado nas compras por PIX. Padrão `abacatepay` |
+| `ABACATEPAY_API_KEY` | Chave `abc_dev_...` (lida pelo adaptador da AbacatePay) |
+| `ABACATEPAY_WEBHOOK_SECRET` | ≥ 32 caracteres aleatórios (lida pelo adaptador da AbacatePay) |
 | `SENTRY_DSN` | Opcional |
 | `ENVIRONMENT` / `RELEASE` | Rótulos no Sentry |
 | `PIX_EXPIRES_IN_SECONDS` | Padrão 1800 |
@@ -377,10 +427,12 @@ Python 3.12 · uv 0.14 (dependências e lockfile) · aiogram 3.34 · FastAPI 0.1
 9. Histórico do git com commits de teste antes dos de implementação.
 10. Sem cancelamento pelo comprador; PIX expira sozinho (padrão 30 min).
 11. Só `PAID` libera entrega; status inesperados geram alerta e nenhuma entrega (tabela na seção 9).
-12. A expiração do pedido é decidida pelo status da AbacatePay, não pelo nosso relógio.
-13. Rota de webhook exige segredo **e** assinatura também no modo teste (a CLI envia a assinatura; o segredo vai na URL).
+12. A expiração do pedido é decidida pelo status do gateway da cobrança, não pelo nosso relógio.
+13. O verificador de avisos da AbacatePay exige segredo **e** assinatura também no modo teste (a CLI envia a assinatura; o segredo vai na URL).
 14. Fluxo de git: ramos curtos + pull request + merge commit (sem squash), commits de teste vermelhos dentro do ramo.
 15. Sem prazo fixo: escopo completo, construído em fatias de ponta a ponta.
+16. Gateways plugáveis (seção 6.4): contrato único + catálogo explícito montado na raiz de composição. Acrescentar um gateway é criar uma pasta e incluí-la na lista de instalados, sem editar núcleo, rota ou reconciliação. Preferido a manter um gateway fixo (mais barato hoje, mas cada gateway novo editaria domínio, serviços e rota) e a um registro global preenchido por importação (estado global, mais difícil de testar).
+17. O núcleo conhece formas de pagamento, não gateways: status normalizado e tipos comuns sem campo de gateway específico; a tradução de status e de avisos fica no adaptador de cada gateway.
 
 ## 17. Deixado para quem constrói
 
@@ -393,7 +445,7 @@ Python 3.12 · uv 0.14 (dependências e lockfile) · aiogram 3.34 · FastAPI 0.1
 ## 18. Riscos conhecidos
 
 - **Documentação da AbacatePay em transição (v1/v2) e contraditória** → usar só v2; fixtures de contrato copiadas da documentação; o E2E contra o sandbox real detecta mudança de contrato.
-- **AbacatePay é empresa menor** → o encaixe `PaymentGateway` permite trocar pelo Asaas (plano B) sem mexer no núcleo.
+- **AbacatePay é empresa menor** → o catálogo de gateways permite acrescentar o Asaas (plano B) como pasta nova e torná-lo o padrão por configuração (`PIX_GATEWAY`), sem mexer no núcleo (seção 6.4).
 - **CLI no CI pode ter exigências não documentadas** → plano de recuo: E2E sem a perna do webhook, confirmando pela reconciliação (o webhook continua coberto pelos testes de integração com payload assinado).
 - **Segredo do webhook trafega na URL quando vem pela CLI** → limpeza no Sentry e no log de acesso (seção 10).
 - **sentry-sdk 3.0 mudou a API** → consultar a documentação atual antes de escrever a inicialização.
